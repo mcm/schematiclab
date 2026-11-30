@@ -18,6 +18,9 @@ const securityHeaders = [
 const nextConfig: NextConfig = {
   allowedDevOrigins: ["3000--main--schematiclab-v2--steve.dev.smcm.xyz"],
   output: "standalone",
+  // `next dev` would otherwise write an AGENTS.md on every start; agent
+  // guidance for this repo lives in CLAUDE.md.
+  agentRules: false,
   // Native module; load it from node_modules rather than bundling it.
   serverExternalPackages: ["@napi-rs/canvas"],
   // Files the MCP renderer (`src/lib/mcp/render.ts`), vanilla appearance
