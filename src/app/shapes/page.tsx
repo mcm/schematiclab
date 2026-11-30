@@ -20,7 +20,14 @@ import {
   TabsList,
   TabsTrigger,
 } from "@iamthemcmaster/ui";
-import { IconArrowLeft, IconDownload, IconLoader2 } from "@tabler/icons-react";
+import {
+  IconArrowLeft,
+  IconDice,
+  IconDownload,
+  IconLoader2,
+  IconPlus,
+  IconTrash,
+} from "@tabler/icons-react";
 import { FormatSelector } from "@/components/format-selector";
 import { InlineError } from "@/components/inline-error";
 import { StaticRenders } from "@/components/static-renders";
@@ -39,11 +46,20 @@ import {
 } from "@/lib/editor-state";
 import {
   defaultShapeName,
+  MAX_PALETTE_BLOCKS,
+  MAX_PALETTE_WEIGHT,
+  MIN_PALETTE_WEIGHT,
   parseMaterial,
-  vanillaMaterialError,
   type ShapePreviewResult,
   type ShapeSpec,
 } from "@/lib/shapes/generate";
+import {
+  checkPaletteRows,
+  paletteShares,
+  rerollSeed,
+  type PaletteFormCheck,
+  type PaletteFormRow,
+} from "@/lib/shapes/palette-form";
 import {
   MAX_DIMENSION,
   MAX_THICKNESS,
@@ -91,6 +107,12 @@ const HINT_STYLE: React.CSSProperties = {
   color: "var(--text-tertiary)",
 };
 
+const ROW_ACTION_STYLE: React.CSSProperties = {
+  display: "inline-flex",
+  alignItems: "center",
+  gap: "var(--space-1)",
+};
+
 function triggerDownload(
   bytes: Uint8Array,
   filename: string,
@@ -128,7 +150,9 @@ interface FormState {
   depth: string;
   hollow: boolean;
   thickness: string;
-  material: string;
+  blocks: PaletteFormRow[];
+  /** Seeds the placement of the blocks; Reroll picks a new one. */
+  seed: number;
   versionId: string;
   name: string;
 }
@@ -141,7 +165,8 @@ const INITIAL_FORM: FormState = {
   depth: "15",
   hollow: false,
   thickness: "1",
-  material: "minecraft:stone_bricks",
+  blocks: [{ id: 0, material: "minecraft:stone_bricks", weight: "1" }],
+  seed: 0,
   versionId: DEFAULT_VERSION_ID,
   name: "",
 };
@@ -149,6 +174,7 @@ const INITIAL_FORM: FormState = {
 // The spec the form describes, or the first thing wrong with it.
 function specFromForm(
   form: FormState,
+  blocks: PaletteFormCheck,
 ): { spec: ShapeSpec; error: null } | { spec: null; error: string } {
   const dims: number[] = [];
   for (const [label, text] of [
@@ -176,10 +202,9 @@ function specFromForm(
     }
     thickness = value;
   }
-  const material = parseMaterial(form.material);
-  if (!material.ok) return { spec: null, error: material.error };
-  const vanillaError = vanillaMaterialError(material.material, form.versionId);
-  if (vanillaError !== null) return { spec: null, error: vanillaError };
+  if (blocks.palette === null) {
+    return { spec: null, error: blocks.firstError ?? "Choose a material." };
+  }
   return {
     spec: {
       shape: form.shape,
@@ -189,7 +214,8 @@ function specFromForm(
       depth: dims[2],
       hollow: form.hollow,
       thickness,
-      material: form.material,
+      palette: blocks.palette,
+      seed: form.seed,
       versionId: form.versionId,
       name: form.name.trim() || undefined,
     },
@@ -248,10 +274,54 @@ export default function ShapeGeneratorPage() {
     [],
   );
 
-  const { spec, error: formError } = React.useMemo(
-    () => specFromForm(form),
-    [form],
+  const blocksCheck = React.useMemo(
+    () => checkPaletteRows(form.blocks, form.versionId),
+    [form.blocks, form.versionId],
   );
+  const shares = React.useMemo(
+    () => paletteShares(blocksCheck.weights),
+    [blocksCheck.weights],
+  );
+  const { spec, error: formError } = React.useMemo(
+    () => specFromForm(form, blocksCheck),
+    [form, blocksCheck],
+  );
+
+  const updateRow = React.useCallback(
+    (id: number, patch: Partial<Omit<PaletteFormRow, "id">>) => {
+      setForm((prev) => ({
+        ...prev,
+        blocks: prev.blocks.map((row) =>
+          row.id === id ? { ...row, ...patch } : row,
+        ),
+      }));
+      setError(null);
+    },
+    [],
+  );
+  const addRow = React.useCallback(() => {
+    setForm((prev) => {
+      if (prev.blocks.length >= MAX_PALETTE_BLOCKS) return prev;
+      const id = Math.max(-1, ...prev.blocks.map((row) => row.id)) + 1;
+      return {
+        ...prev,
+        blocks: [...prev.blocks, { id, material: "", weight: "1" }],
+      };
+    });
+    setError(null);
+  }, []);
+  const removeRow = React.useCallback((id: number) => {
+    setForm((prev) =>
+      prev.blocks.length <= 1
+        ? prev
+        : { ...prev, blocks: prev.blocks.filter((row) => row.id !== id) },
+    );
+    setError(null);
+  }, []);
+  const reroll = React.useCallback(() => {
+    setForm((prev) => ({ ...prev, seed: rerollSeed(prev.seed) }));
+    setError(null);
+  }, []);
   const specKey = spec === null ? null : JSON.stringify(spec);
 
   const catalogScope = React.useMemo(
@@ -261,19 +331,6 @@ export default function ShapeGeneratorPage() {
     }),
     [form.versionId],
   );
-  const materialSuggestions = React.useMemo(
-    () =>
-      searchBlockCatalog(form.material, MAX_MATERIAL_SUGGESTIONS, catalogScope),
-    [form.material, catalogScope],
-  );
-  const materialNote = React.useMemo(() => {
-    const parsed = parseMaterial(form.material);
-    if (!parsed.ok || parsed.material.blockId.startsWith("minecraft:")) {
-      return null;
-    }
-    if (isCatalogedBlockId(parsed.material.blockId, catalogScope)) return null;
-    return `${parsed.material.blockId} isn't in a mod file loaded for Minecraft ${form.versionId}. It will be written as typed.`;
-  }, [form.material, form.versionId, catalogScope]);
 
   // Regenerate the preview shortly after the form settles. Only the latest
   // request's answer is kept. Cancelling a download also drops an in-flight
@@ -600,27 +657,75 @@ export default function ShapeGeneratorPage() {
             </div>
 
             <div style={FIELD_STYLE}>
-              <Label htmlFor="shape-material">Material</Label>
-              <Input
-                id="shape-material"
-                type="text"
-                value={form.material}
-                placeholder="e.g. minecraft:oak_log[axis=y]"
-                autoComplete="off"
-                spellCheck={false}
-                list="shape-material-suggestions"
-                onChange={(e) => update("material", e.currentTarget.value)}
-              />
-              <datalist id="shape-material-suggestions">
-                {materialSuggestions.map((option) => (
-                  <option key={option} value={option} />
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: "var(--space-2)",
+                }}
+              >
+                <Label id="shape-blocks-label" htmlFor="shape-block-0">
+                  Blocks
+                </Label>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  disabled={form.blocks.length < 2}
+                  onClick={reroll}
+                  title={
+                    form.blocks.length < 2
+                      ? "Add another block to mix them"
+                      : "Pick a new random arrangement of the blocks"
+                  }
+                  style={ROW_ACTION_STYLE}
+                >
+                  <IconDice size={14} aria-hidden="true" />
+                  Reroll
+                </Button>
+              </div>
+              <div
+                role="list"
+                aria-labelledby="shape-blocks-label"
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "var(--space-2)",
+                }}
+              >
+                {form.blocks.map((row, index) => (
+                  <PaletteRowEditor
+                    key={row.id}
+                    row={row}
+                    index={index}
+                    error={blocksCheck.rowErrors[index] ?? null}
+                    share={shares[index] ?? null}
+                    canRemove={form.blocks.length > 1}
+                    versionId={form.versionId}
+                    catalogScope={catalogScope}
+                    onChange={updateRow}
+                    onRemove={removeRow}
+                  />
                 ))}
-              </datalist>
+              </div>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={form.blocks.length >= MAX_PALETTE_BLOCKS}
+                onClick={addRow}
+                style={{ ...ROW_ACTION_STYLE, alignSelf: "flex-start" }}
+              >
+                <IconPlus size={14} aria-hidden="true" />
+                Add block
+              </Button>
               <p style={HINT_STYLE}>
-                {materialNote ??
-                  (form.versionId === "1.12.2"
-                    ? "Use 1.13+ block ids; they are written as their 1.12 block states."
-                    : "Add block properties in brackets, e.g. [axis=x].")}
+                {form.blocks.length >= MAX_PALETTE_BLOCKS
+                  ? `A shape can mix at most ${MAX_PALETTE_BLOCKS} blocks.`
+                  : form.versionId === "1.12.2"
+                    ? "Use 1.13+ block ids; they are written as their 1.12 block states. Each block fills its share of the shape at random."
+                    : "Add block properties in brackets, e.g. [axis=x]. Each block fills its share of the shape at random."}
               </p>
             </div>
 
@@ -713,6 +818,140 @@ export default function ShapeGeneratorPage() {
         <ShapePreview preview={preview} />
       </div>
     </main>
+  );
+}
+
+type CatalogScope = Parameters<typeof searchBlockCatalog>[2];
+
+interface PaletteRowEditorProps {
+  row: PaletteFormRow;
+  index: number;
+  error: string | null;
+  /** Whole-number percentage of the total weight, or null. */
+  share: number | null;
+  canRemove: boolean;
+  versionId: string;
+  catalogScope: CatalogScope;
+  onChange: (id: number, patch: Partial<Omit<PaletteFormRow, "id">>) => void;
+  onRemove: (id: number) => void;
+}
+
+// One row of the Blocks list: block state (with its own suggestions and
+// mod-block note), weight, share and remove button.
+function PaletteRowEditor({
+  row,
+  index,
+  error,
+  share,
+  canRemove,
+  versionId,
+  catalogScope,
+  onChange,
+  onRemove,
+}: PaletteRowEditorProps) {
+  const inputId = `shape-block-${index}`;
+  const listId = `shape-block-suggestions-${row.id}`;
+  const errorId = `shape-block-error-${row.id}`;
+  const label = `Block ${index + 1}`;
+  const suggestions = React.useMemo(
+    () =>
+      searchBlockCatalog(row.material, MAX_MATERIAL_SUGGESTIONS, catalogScope),
+    [row.material, catalogScope],
+  );
+  const note = React.useMemo(() => {
+    const parsed = parseMaterial(row.material);
+    if (!parsed.ok || parsed.material.blockId.startsWith("minecraft:")) {
+      return null;
+    }
+    if (isCatalogedBlockId(parsed.material.blockId, catalogScope)) return null;
+    return `${parsed.material.blockId} isn't in a mod file loaded for Minecraft ${versionId}. It will be written as typed.`;
+  }, [row.material, versionId, catalogScope]);
+
+  return (
+    <div
+      role="listitem"
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        gap: "var(--space-1)",
+      }}
+    >
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          gap: "var(--space-2)",
+        }}
+      >
+        <Input
+          id={inputId}
+          type="text"
+          value={row.material}
+          placeholder="e.g. minecraft:oak_log[axis=y]"
+          autoComplete="off"
+          spellCheck={false}
+          list={listId}
+          aria-label={label}
+          aria-invalid={error !== null}
+          aria-describedby={error !== null ? errorId : undefined}
+          onChange={(e) =>
+            onChange(row.id, { material: e.currentTarget.value })
+          }
+          style={{ flex: 1, minWidth: 0 }}
+        />
+        <datalist id={listId}>
+          {suggestions.map((option) => (
+            <option key={option} value={option} />
+          ))}
+        </datalist>
+        <Input
+          type="number"
+          inputMode="numeric"
+          min={MIN_PALETTE_WEIGHT}
+          max={MAX_PALETTE_WEIGHT}
+          step={1}
+          value={row.weight}
+          aria-label={`${label} weight`}
+          title={`Weight, a whole number from ${MIN_PALETTE_WEIGHT} to ${MAX_PALETTE_WEIGHT}`}
+          onChange={(e) => onChange(row.id, { weight: e.currentTarget.value })}
+          style={{ width: 72, flex: "none" }}
+        />
+        <span
+          aria-label={`${label} share`}
+          title="Share of the shape's blocks"
+          style={{
+            width: 40,
+            flex: "none",
+            textAlign: "right",
+            fontSize: "var(--text-sm)",
+            fontVariantNumeric: "tabular-nums",
+            color: "var(--text-secondary)",
+          }}
+        >
+          {share === null ? "–" : `${share}%`}
+        </span>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          disabled={!canRemove}
+          onClick={() => onRemove(row.id)}
+          aria-label={`Remove ${label}`}
+          title={
+            canRemove ? `Remove ${label}` : "A shape needs at least one block"
+          }
+        >
+          <IconTrash size={14} aria-hidden="true" />
+        </Button>
+      </div>
+      {error !== null ? (
+        <p id={errorId} style={{ ...HINT_STYLE, color: "var(--danger-fg)" }}>
+          {error}
+        </p>
+      ) : note !== null ? (
+        <p style={HINT_STYLE}>{note}</p>
+      ) : null}
+    </div>
   );
 }
 
