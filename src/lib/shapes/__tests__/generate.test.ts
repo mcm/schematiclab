@@ -11,7 +11,10 @@ import {
   buildShapeProjection,
   defaultShapeName,
   materialForVersion,
+  MAX_PALETTE_BLOCKS,
+  MAX_PALETTE_WEIGHT,
   MAX_SHAPE_BLOCKS,
+  MIN_PALETTE_WEIGHT,
   parseMaterial,
   type ShapeSpec,
 } from "../generate";
@@ -284,5 +287,284 @@ describe("buildShapePreview", () => {
       ok: false,
       error: "minecraft:air would generate an empty schematic.",
     });
+  });
+});
+
+describe("block palettes", () => {
+  const CUBE: ShapeSpec = {
+    shape: "cuboid",
+    width: 20,
+    height: 20,
+    depth: 20,
+    versionId: "1.20.1",
+  };
+  const MIX: ShapeSpec = {
+    ...CUBE,
+    palette: [
+      { material: "stone_bricks", weight: 6 },
+      { material: "mossy_stone_bricks", weight: 3 },
+      { material: "cracked_stone_bricks", weight: 1 },
+    ],
+    seed: 42,
+  };
+
+  function build(spec: ShapeSpec): ParsedSchematicProjection {
+    const result = buildShapeProjection(spec);
+    if (!result.ok) throw new Error(result.error);
+    return result.projection;
+  }
+
+  function errorOf(spec: ShapeSpec): string | null {
+    const result = buildShapeProjection(spec);
+    return result.ok ? null : result.error;
+  }
+
+  it("exports the palette limits", () => {
+    expect(MAX_PALETTE_BLOCKS).toBe(16);
+    expect(MIN_PALETTE_WEIGHT).toBe(1);
+    expect(MAX_PALETTE_WEIGHT).toBe(100);
+  });
+
+  it("places the same blocks for the same seed and others for another", () => {
+    const blocks = (p: ParsedSchematicProjection) =>
+      p.regions[0].blocks.map((b) => p.palette[b.paletteIndex].blockState);
+    expect(build(MIX)).toEqual(build(MIX));
+    const small: ShapeSpec = { ...MIX, width: 8, height: 8, depth: 8 };
+    expect(blocks(build({ ...small, seed: 1 }))).not.toEqual(
+      blocks(build({ ...small, seed: 2 })),
+    );
+    // No seed means seed 0.
+    expect(build({ ...MIX, seed: undefined })).toEqual(
+      build({ ...MIX, seed: 0 }),
+    );
+  });
+
+  it("places blocks in proportion to their weights", () => {
+    const projection = build(MIX);
+    const total = projection.totalBlocks;
+    expect(total).toBe(8000);
+    const share = (id: string) =>
+      projection.palette.find((e) => e.blockId === id)!.count / total;
+    expect(share("minecraft:stone_bricks")).toBeCloseTo(0.6, 1);
+    expect(share("minecraft:mossy_stone_bricks")).toBeCloseTo(0.3, 1);
+    expect(share("minecraft:cracked_stone_bricks")).toBeCloseTo(0.1, 1);
+  });
+
+  it("lists each placed state once with its real count", () => {
+    const projection = build(MIX);
+    expect(projection.palette.map((e) => e.blockState)).toEqual([
+      "minecraft:stone_bricks",
+      "minecraft:mossy_stone_bricks",
+      "minecraft:cracked_stone_bricks",
+    ]);
+    const counts = projection.palette.map(() => 0);
+    for (const block of projection.regions[0].blocks) {
+      counts[block.paletteIndex]++;
+    }
+    expect(counts).toEqual(projection.palette.map((e) => e.count));
+    expect(counts.reduce((a, b) => a + b, 0)).toBe(projection.totalBlocks);
+  });
+
+  it("leaves out blocks that got no placements", () => {
+    // One block, one rare entry: weight 1 against 100 rarely lands.
+    const spec: ShapeSpec = {
+      ...CUBE,
+      width: 1,
+      height: 1,
+      depth: 1,
+      palette: [
+        { material: "dirt", weight: 100 },
+        { material: "stone", weight: 1 },
+      ],
+    };
+    let seed = 0;
+    let projection = build({ ...spec, seed });
+    while (projection.palette[0].blockId !== "minecraft:dirt") {
+      projection = build({ ...spec, seed: ++seed });
+    }
+    expect(projection.palette).toEqual([
+      {
+        blockState: "minecraft:dirt",
+        blockId: "minecraft:dirt",
+        properties: {},
+        count: 1,
+      },
+    ]);
+    expect(projection.regions[0].blocks[0].paletteIndex).toBe(0);
+
+    // Only the second entry placed: its paletteIndex is remapped to 0.
+    seed = 0;
+    const flipped: ShapeSpec = {
+      ...spec,
+      palette: [
+        { material: "dirt", weight: 1 },
+        { material: "stone", weight: 100 },
+      ],
+    };
+    projection = build({ ...flipped, seed });
+    while (projection.palette[0].blockId !== "minecraft:stone") {
+      projection = build({ ...flipped, seed: ++seed });
+    }
+    expect(projection.palette.map((e) => e.blockId)).toEqual([
+      "minecraft:stone",
+    ]);
+    expect(projection.regions[0].blocks[0].paletteIndex).toBe(0);
+  });
+
+  it("merges entries 1.12.2 writes as the same state", () => {
+    const projection = build({
+      ...CUBE,
+      width: 4,
+      height: 4,
+      depth: 4,
+      versionId: "1.12.2",
+      palette: [
+        { material: "oak_log[axis=y]", weight: 1 },
+        // Bark-only logs are written as 1.12's axis=none oak log.
+        { material: "oak_wood[axis=y]", weight: 1 },
+        { material: "oak_wood[axis=x]", weight: 1 },
+        { material: "granite", weight: 1 },
+      ],
+    });
+    const states = projection.palette.map((e) => e.blockState);
+    expect([...states].sort()).toEqual([
+      "minecraft:log[axis=none,variant=oak]",
+      "minecraft:log[axis=y,variant=oak]",
+      "minecraft:stone[variant=granite]",
+    ]);
+    expect(projection.palette.reduce((n, e) => n + e.count, 0)).toBe(64);
+    for (const block of projection.regions[0].blocks) {
+      expect(projection.palette[block.paletteIndex]).toBeDefined();
+    }
+  });
+
+  it("matches the material shorthand with a one-block palette", () => {
+    const material = build({ ...SPHERE, material: "oak_log[axis=x]" });
+    expect(
+      build({
+        ...SPHERE,
+        material: undefined,
+        palette: [{ material: "oak_log[axis=x]", weight: 7 }],
+        seed: 99,
+      }),
+    ).toEqual(material);
+    expect(material.palette).toHaveLength(1);
+    expect(material.regions[0].blocks.every((b) => b.paletteIndex === 0)).toBe(
+      true,
+    );
+    // The palette wins over material.
+    expect(
+      build({
+        ...SPHERE,
+        material: "dirt",
+        palette: [{ material: "oak_log[axis=x]", weight: 1 }],
+      }),
+    ).toEqual(material);
+  });
+
+  it("works for previews", () => {
+    const preview = buildShapePreview(MIX, MAX_SHAPE_BLOCKS);
+    expect(preview.ok && preview.projection).toEqual(build(MIX));
+  });
+
+  it("rejects invalid palettes, naming the entry or rule", () => {
+    const entries = (n: number) =>
+      Array.from({ length: n }, (_, i) => ({
+        material: `create:block_${i}`,
+        weight: 1,
+      }));
+    expect(errorOf({ ...CUBE, palette: [] })).toBe(
+      "Choose at least one block.",
+    );
+    expect(errorOf({ ...CUBE, palette: entries(16) })).toBeNull();
+    expect(errorOf({ ...CUBE, palette: entries(17) })).toBe(
+      "A shape can mix at most 16 blocks, not 17.",
+    );
+    for (const weight of [0, 101, 1.5, Number.NaN]) {
+      expect(
+        errorOf({
+          ...CUBE,
+          palette: [
+            { material: "dirt", weight: 1 },
+            { material: "minecraft:mossy_stone_bricks", weight },
+          ],
+        }),
+      ).toBe(
+        "Block 2 (minecraft:mossy_stone_bricks): The weight must be a whole number from 1 to 100.",
+      );
+    }
+    expect(
+      errorOf({
+        ...CUBE,
+        palette: [
+          { material: "oak_log[axis=x]", weight: 1 },
+          { material: "minecraft:oak_log[axis=x]", weight: 2 },
+        ],
+      }),
+    ).toBe(
+      "Block 2 (minecraft:oak_log[axis=x]): minecraft:oak_log[axis=x] is already block 1.",
+    );
+    expect(
+      errorOf({
+        ...CUBE,
+        palette: [
+          { material: "dirt", weight: 1 },
+          { material: "not a block", weight: 1 },
+        ],
+      }),
+    ).toBe(
+      'Block 2 (not a block): "not a block" isn\'t a block id. Use namespace:block or namespace:block[property=value].',
+    );
+    expect(
+      errorOf({
+        ...CUBE,
+        palette: [
+          { material: "dirt", weight: 1 },
+          { material: " ", weight: 1 },
+        ],
+      }),
+    ).toBe("Block 2: Choose a material.");
+    expect(
+      errorOf({
+        ...CUBE,
+        versionId: "1.18.2",
+        palette: [
+          { material: "dirt", weight: 1 },
+          { material: "cherry_planks", weight: 1 },
+        ],
+      }),
+    ).toBe(
+      "Block 2 (cherry_planks): minecraft:cherry_planks isn't a block in Minecraft 1.18.2.",
+    );
+    const noLegacy = errorOf({
+      ...CUBE,
+      versionId: "1.12.2",
+      palette: [{ material: "minecraft:mushroom_stem", weight: 1 }],
+    });
+    expect(noLegacy).toMatch(/^Block 1 \(minecraft:mushroom_stem\): /);
+    expect(noLegacy).toContain("has no Minecraft 1.12.2 equivalent.");
+    expect(errorOf({ ...MIX, seed: Number.NaN })).toBe(
+      "The seed must be a number.",
+    );
+  });
+
+  it("keeps the material shorthand's messages unprefixed", () => {
+    expect(
+      errorOf({ ...SPHERE, material: "cherry_planks", versionId: "1.18.2" }),
+    ).toBe("minecraft:cherry_planks isn't a block in Minecraft 1.18.2.");
+    expect(errorOf({ ...SPHERE, material: "air" })).toBe(
+      "minecraft:air would generate an empty schematic.",
+    );
+    expect(errorOf({ ...SPHERE, material: undefined })).toBe(
+      "Choose a material.",
+    );
+  });
+
+  it("names the shape after the first block", () => {
+    expect(defaultShapeName(SPHERE)).toBe("stone_bricks_ellipsoid_5x5x5");
+    expect(defaultShapeName({ ...MIX, material: "dirt" })).toBe(
+      "stone_bricks_cuboid_20x20x20",
+    );
+    expect(build(MIX).name).toBe("stone_bricks_cuboid_20x20x20");
   });
 });
