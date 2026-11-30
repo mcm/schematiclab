@@ -1,5 +1,5 @@
-// Shape Generator: a shape, a material and a Minecraft version become a
-// `ParsedSchematicProjection`, which `serializeSchematic` (the Advanced
+// Shape Generator: a shape, a weighted block palette (or one material) and a
+// Minecraft version become a `ParsedSchematicProjection`, which `serializeSchematic` (the Advanced
 // Editor's export path) writes in any output format. Worker-safe.
 
 import type { ParsedSchematicProjection } from "../convert";
@@ -22,6 +22,13 @@ import {
 /** Most blocks one generated schematic may hold. */
 export const MAX_SHAPE_BLOCKS = 2_000_000;
 
+/** Most entries a shape's block palette may have. */
+export const MAX_PALETTE_BLOCKS = 16;
+/** Smallest weight of a palette entry. */
+export const MIN_PALETTE_WEIGHT = 1;
+/** Largest weight of a palette entry. */
+export const MAX_PALETTE_WEIGHT = 100;
+
 // Materials are typed as flattened (1.13+) ids, which is also what
 // `vanillaBlocksForVersion` lists for 1.12.2. 1.12.2 shapes are written with
 // the Forge 1.12 block state of the material instead.
@@ -41,9 +48,28 @@ function legacyStateFor(idMeta: string): string | undefined {
   return legacyStates.get(idMeta);
 }
 
-export interface ShapeSpec extends ShapeOptions {
+/** One block of a shape's palette. */
+export interface ShapePaletteEntry {
   /** Block state, e.g. `minecraft:oak_log[axis=x]`; `minecraft:` may be left off. */
   material: string;
+  /** Whole number from `MIN_PALETTE_WEIGHT` to `MAX_PALETTE_WEIGHT`. */
+  weight: number;
+}
+
+export interface ShapeSpec extends ShapeOptions {
+  /**
+   * Shorthand for a one-block palette: a block state, e.g.
+   * `minecraft:oak_log[axis=x]`; `minecraft:` may be left off. Ignored when
+   * `palette` is given. Its errors carry no `Block N (…)` prefix.
+   */
+  material?: string;
+  /**
+   * 1 to `MAX_PALETTE_BLOCKS` blocks, each filled voxel picking one at random
+   * in proportion to the weights. Wins over `material`.
+   */
+  palette?: ShapePaletteEntry[];
+  /** Seeds the placement of a palette's blocks (default 0). */
+  seed?: number;
   /** `KNOWN_VERSIONS` key. */
   versionId: string;
   name?: string;
@@ -166,28 +192,126 @@ export type ShapePreviewResult =
 
 interface PreparedShape {
   version: MinecraftVersion;
-  state: BlockState;
+  /** Written block states, one per distinct state. */
+  states: BlockState[];
+  /** Per palette entry: its weight and the index of its written state. */
+  entries: { weight: number; state: number }[];
   grid: VoxelGrid;
+}
+
+type Failure = { ok: false; error: string };
+
+// The written states of `spec`'s blocks, with the entries that pick them.
+function prepareBlocks(
+  spec: ShapeSpec,
+):
+  | ({ ok: true } & Pick<PreparedShape, "version" | "states" | "entries">)
+  | Failure {
+  if (spec.palette === undefined) {
+    // The `material` shorthand: today's checks and messages, unprefixed.
+    const parsed = parseMaterial(spec.material ?? "");
+    if (!parsed.ok) return parsed;
+    const version = versionOf(spec.versionId);
+    if (!version.ok) return version;
+    const materialError = vanillaMaterialError(parsed.material, spec.versionId);
+    if (materialError !== null) return { ok: false, error: materialError };
+    const written = materialForVersion(parsed.material, spec.versionId);
+    if (!written.ok) return written;
+    return {
+      ok: true,
+      version: version.version,
+      states: [written.state],
+      entries: [{ weight: 1, state: 0 }],
+    };
+  }
+
+  const palette = spec.palette;
+  if (palette.length === 0) {
+    return { ok: false, error: "Choose at least one block." };
+  }
+  if (palette.length > MAX_PALETTE_BLOCKS) {
+    return {
+      ok: false,
+      error: `A shape can mix at most ${MAX_PALETTE_BLOCKS} blocks, not ${palette.length}.`,
+    };
+  }
+  if (spec.seed !== undefined && !Number.isFinite(spec.seed)) {
+    return { ok: false, error: "The seed must be a number." };
+  }
+  const version = versionOf(spec.versionId);
+  if (!version.ok) return version;
+
+  const states: BlockState[] = [];
+  const stateIndex = new Map<string, number>();
+  const entries: PreparedShape["entries"] = [];
+  const typed = new Map<string, number>();
+  for (let i = 0; i < palette.length; i++) {
+    const entry = palette[i];
+    const fail = (error: string): Failure => ({
+      ok: false,
+      error: `${paletteEntryLabel(i, entry.material)}: ${error}`,
+    });
+    const parsed = parseMaterial(entry.material);
+    if (!parsed.ok) return fail(parsed.error);
+    if (
+      !Number.isInteger(entry.weight) ||
+      entry.weight < MIN_PALETTE_WEIGHT ||
+      entry.weight > MAX_PALETTE_WEIGHT
+    ) {
+      return fail(
+        `The weight must be a whole number from ${MIN_PALETTE_WEIGHT} to ${MAX_PALETTE_WEIGHT}.`,
+      );
+    }
+    const key = new BlockState({
+      Name: parsed.material.blockId,
+      Properties: parsed.material.properties,
+    }).toString();
+    const first = typed.get(key);
+    if (first !== undefined) {
+      return fail(`${key} is already block ${first + 1}.`);
+    }
+    typed.set(key, i);
+    const materialError = vanillaMaterialError(parsed.material, spec.versionId);
+    if (materialError !== null) return fail(materialError);
+    const written = materialForVersion(parsed.material, spec.versionId);
+    if (!written.ok) return fail(written.error);
+    // 1.12.2 can write two typed blocks as the same state: they share it.
+    const writtenKey = written.state.toString();
+    let state = stateIndex.get(writtenKey);
+    if (state === undefined) {
+      state = states.length;
+      states.push(written.state);
+      stateIndex.set(writtenKey, state);
+    }
+    entries.push({ weight: entry.weight, state });
+  }
+  return { ok: true, version: version.version, states, entries };
+}
+
+/** How errors name palette entry `index`, e.g. `Block 2 (minecraft:dirt)`. */
+export function paletteEntryLabel(index: number, material: string): string {
+  const text = material.trim();
+  return text.length > 0
+    ? `Block ${index + 1} (${text})`
+    : `Block ${index + 1}`;
+}
+
+function versionOf(
+  versionId: string,
+): { ok: true; version: MinecraftVersion } | Failure {
+  try {
+    return { ok: true, version: getVersion(versionId) };
+  } catch (err) {
+    return { ok: false, error: (err as Error).message };
+  }
 }
 
 // Validates `spec` and builds its occupancy grid.
 function prepareShape(
   spec: ShapeSpec,
-): ({ ok: true } & PreparedShape) | { ok: false; error: string } {
-  const parsed = parseMaterial(spec.material);
-  if (!parsed.ok) return parsed;
-  const material = parsed.material;
-
-  let version: MinecraftVersion;
-  try {
-    version = getVersion(spec.versionId);
-  } catch (err) {
-    return { ok: false, error: (err as Error).message };
-  }
-  const materialError = vanillaMaterialError(material, spec.versionId);
-  if (materialError !== null) return { ok: false, error: materialError };
-  const written = materialForVersion(material, spec.versionId);
-  if (!written.ok) return written;
+): ({ ok: true } & PreparedShape) | Failure {
+  const blocks = prepareBlocks(spec);
+  if (!blocks.ok) return blocks;
 
   let grid;
   try {
@@ -204,15 +328,49 @@ function prepareShape(
       error: `This shape has ${grid.count.toLocaleString("en-US")} blocks, more than the ${MAX_SHAPE_BLOCKS.toLocaleString("en-US")} allowed. Make it smaller or hollow.`,
     };
   }
-  return { ok: true, version, state: written.state, grid };
+  return { ...blocks, grid };
+}
+
+/** mulberry32: a small, fast 32-bit PRNG. Returns floats in [0, 1). */
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// Picks a written state per filled voxel: always state 0 when there is only
+// one, else by cumulative weight from a PRNG seeded with `seed`.
+function statePicker(
+  entries: PreparedShape["entries"],
+  stateCount: number,
+  seed: number,
+): () => number {
+  if (stateCount === 1) return () => 0;
+  const cumulative: number[] = [];
+  let total = 0;
+  for (const entry of entries) {
+    total += entry.weight;
+    cumulative.push(total);
+  }
+  const random = mulberry32(seed);
+  return () => {
+    const r = random() * total;
+    let i = 0;
+    while (r >= cumulative[i]) i++;
+    return entries[i].state;
+  };
 }
 
 function projectionOf(
   spec: ShapeSpec,
-  { version, state, grid }: PreparedShape,
+  { version, states, entries, grid }: PreparedShape,
 ): ParsedSchematicProjection {
-  const properties: Record<string, string> = {};
-  for (const [k, v] of state.Properties) properties[k] = v;
+  const pick = statePicker(entries, states.length, spec.seed ?? 0);
+  const counts = new Array<number>(states.length).fill(0);
 
   const [w, h, d] = grid.size;
   const blocks: ParsedSchematicProjection["regions"][number]["blocks"] =
@@ -222,10 +380,31 @@ function projectionOf(
     for (let z = 0; z < d; z++) {
       for (let x = 0; x < w; x++) {
         if (grid.filled[voxelIndex(grid.size, x, y, z)]) {
-          blocks[n++] = { pos: [x, y, z], paletteIndex: 0 };
+          const state = pick();
+          counts[state]++;
+          blocks[n++] = { pos: [x, y, z], paletteIndex: state };
         }
       }
     }
+  }
+
+  // The palette lists only the states that got blocks.
+  const palette: ParsedSchematicProjection["palette"] = [];
+  const remap = new Array<number>(states.length).fill(-1);
+  states.forEach((state, i) => {
+    if (counts[i] === 0) return;
+    const properties: Record<string, string> = {};
+    for (const [k, v] of state.Properties) properties[k] = v;
+    remap[i] = palette.length;
+    palette.push({
+      blockState: state.toString(),
+      blockId: state.Name,
+      properties,
+      count: counts[i],
+    });
+  });
+  if (palette.length !== states.length) {
+    for (const block of blocks) block.paletteIndex = remap[block.paletteIndex];
   }
 
   return {
@@ -235,14 +414,7 @@ function projectionOf(
     inputFormat: "Litematic",
     minecraftVersion: version,
     totalBlocks: grid.count,
-    palette: [
-      {
-        blockState: state.toString(),
-        blockId: state.Name,
-        properties,
-        count: grid.count,
-      },
-    ],
+    palette,
     regions: [
       {
         origin: [0, 0, 0],
@@ -280,9 +452,15 @@ export function buildShapePreview(
   };
 }
 
-/** e.g. `stone_bricks_hollow_ellipsoid_15x10x15`. */
+/**
+ * e.g. `stone_bricks_hollow_ellipsoid_15x10x15`, after the palette's first
+ * block (or `material`).
+ */
 export function defaultShapeName(spec: ShapeSpec): string {
-  const parsed = parseMaterial(spec.material);
+  const parsed = parseMaterial(
+    (spec.palette !== undefined ? spec.palette[0]?.material : spec.material) ??
+      "",
+  );
   const material = parsed.ok
     ? parsed.material.blockId.slice(parsed.material.blockId.indexOf(":") + 1)
     : "shape";
