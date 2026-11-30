@@ -28,6 +28,11 @@ export const MAX_PALETTE_BLOCKS = 16;
 export const MIN_PALETTE_WEIGHT = 1;
 /** Largest weight of a palette entry. */
 export const MAX_PALETTE_WEIGHT = 100;
+/**
+ * Largest palette seed (seeds are whole numbers from 0). Every seed in range
+ * is its own PRNG state, so different seeds give different arrangements.
+ */
+export const MAX_PALETTE_SEED = 0xffff_ffff;
 
 // Materials are typed as flattened (1.13+) ids, which is also what
 // `vanillaBlocksForVersion` lists for 1.12.2. 1.12.2 shapes are written with
@@ -68,7 +73,10 @@ export interface ShapeSpec extends ShapeOptions {
    * in proportion to the weights. Wins over `material`.
    */
   palette?: ShapePaletteEntry[];
-  /** Seeds the placement of a palette's blocks (default 0). */
+  /**
+   * Seeds the placement of a palette's blocks: a whole number from 0 to
+   * `MAX_PALETTE_SEED` (default 0). Other values are rejected.
+   */
   seed?: number;
   /** `KNOWN_VERSIONS` key. */
   versionId: string;
@@ -235,8 +243,18 @@ function prepareBlocks(
       error: `A shape can mix at most ${MAX_PALETTE_BLOCKS} blocks, not ${palette.length}.`,
     };
   }
-  if (spec.seed !== undefined && !Number.isFinite(spec.seed)) {
-    return { ok: false, error: "The seed must be a number." };
+  if (
+    spec.seed !== undefined &&
+    !(
+      Number.isInteger(spec.seed) &&
+      spec.seed >= 0 &&
+      spec.seed <= MAX_PALETTE_SEED
+    )
+  ) {
+    return {
+      ok: false,
+      error: `The seed must be a whole number from 0 to ${MAX_PALETTE_SEED}.`,
+    };
   }
   const version = versionOf(spec.versionId);
   if (!version.ok) return version;

@@ -12,6 +12,7 @@ import {
   defaultShapeName,
   materialForVersion,
   MAX_PALETTE_BLOCKS,
+  MAX_PALETTE_SEED,
   MAX_PALETTE_WEIGHT,
   MAX_SHAPE_BLOCKS,
   MIN_PALETTE_WEIGHT,
@@ -543,9 +544,12 @@ describe("block palettes", () => {
     });
     expect(noLegacy).toMatch(/^Block 1 \(minecraft:mushroom_stem\): /);
     expect(noLegacy).toContain("has no Minecraft 1.12.2 equivalent.");
-    expect(errorOf({ ...MIX, seed: Number.NaN })).toBe(
-      "The seed must be a number.",
-    );
+    for (const seed of [Number.NaN, 1.5, 0.25, -1, MAX_PALETTE_SEED + 1]) {
+      expect(errorOf({ ...MIX, seed })).toBe(
+        `The seed must be a whole number from 0 to ${MAX_PALETTE_SEED}.`,
+      );
+    }
+    expect(errorOf({ ...MIX, seed: MAX_PALETTE_SEED })).toBeNull();
   });
 
   it("keeps the material shorthand's messages unprefixed", () => {
